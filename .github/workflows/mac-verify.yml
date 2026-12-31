@@ -89,7 +89,9 @@ jobs:
               # Only fixed diagnostic codes and exception names can reach public output.
               grep -E '^Spaceport (host failed|cannot start)[ :().a-zA-Z0-9_-]{1,72}$' "$log" || true
               grep -Eo '^[a-zA-Z_.]+(Error|Exception):' "$log" | tail -n 4 || true
-              grep -Eo 'line [0-9]+, in [a-zA-Z_]+' "$log" | tail -n 4 || true
+              grep -Eo '(NS|WK|PyObjC)[A-Za-z]+(Exception|Error)|uncaught exception|unrecognized selector|EXC_[A-Z_]+|SIG[A-Z]+|[Ff]atal Python error|Assertion failed|Unexpectedly found nil|PyObjCTools|problem parsing|No protocol metadata|incorrect signature|abort trap|[A-Za-z]+Error:' "$log" | tail -n 15 || true
+              grep -Eo 'TRACE [0-9A-Za-z_. -]{1,60}' "$log" | tail -n 26 || true
+              grep -Eo '(line [0-9]+ in [a-zA-Z_]+|line [0-9]+, in [a-zA-Z_]+|[a-zA-Z]+[.]py:[0-9]+)' "$log" | tail -n 14 || true
               exit 1
             fi
           done
