@@ -21,7 +21,7 @@ on:
 
 # Run by the repository owner only, on request. No checkout or public artifacts.
 permissions:
-  contents: read
+  contents: write  # Temporary GitHub requirement for retrieving the inaccessible draft. No writes in any step.
 
 jobs:
   verify:
