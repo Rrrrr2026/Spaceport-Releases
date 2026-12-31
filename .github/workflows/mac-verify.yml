@@ -1,4 +1,4 @@
-name: Check private Mac build
+name: Check sealed Mac preview
 on:
   workflow_dispatch:
     inputs:
@@ -7,89 +7,95 @@ on:
         required: true
         type: string
       build:
-        description: Test build number
+        description: Development build number
+        required: true
+        type: string
+      source:
+        description: Approved source manifest SHA-256
         required: true
         type: string
       arm64:
-        description: Reviewed Apple silicon SHA-256
+        description: Apple silicon input SHA-256
         required: true
         type: string
       intel:
-        description: Reviewed Intel SHA-256
+        description: Intel input SHA-256
         required: true
         type: string
 
-# Run by the repository owner only, on request. No checkout or public artifacts.
+# Restricted to this manual development check. No publishing or repository checkout.
 permissions:
-  contents: read
+  contents: write
 
 jobs:
   verify:
     if: github.event_name == 'workflow_dispatch' && github.actor == github.repository_owner && github.ref == 'refs/heads/main'
-    timeout-minutes: 8
+    timeout-minutes: 13
     strategy:
       fail-fast: false
       matrix:
         include:
-          - os: macos-15
+          - os: macos-26
             cpu: arm64
-          - os: macos-15-intel
+          - os: macos-26-intel
             cpu: x86_64
     runs-on: ${{ matrix.os }}
+    env:
+      CANDIDATE: ${{ inputs.candidate }}
+      BUILD: ${{ inputs.build }}
+      MANIFEST: ${{ inputs.source }}
+      CPU: ${{ matrix.cpu }}
     steps:
-      - name: Fetch and verify the unpublished binary
+      - name: Fetch approved, unpublished input
         env:
           GH_TOKEN: ${{ github.token }}
-          CANDIDATE: ${{ inputs.candidate }}
-          BUILD: ${{ inputs.build }}
-          CPU: ${{ matrix.cpu }}
           EXPECTED: ${{ matrix.cpu == 'arm64' && inputs.arm64 || inputs.intel }}
         shell: bash
         run: |
           set -euo pipefail
           [[ "$(uname -m)" == "$CPU" && "$CANDIDATE" =~ ^[0-9]+$ && "$BUILD" =~ ^[1-9][0-9]{0,4}$ ]]
-          [[ "$EXPECTED" =~ ^[0-9a-f]{64}$ ]]
-          repo="repos/$GITHUB_REPOSITORY"
+          [[ "$CANDIDATE" == "505431510" && "$EXPECTED" =~ ^[0-9a-f]{64}$ && "$MANIFEST" =~ ^[0-9a-f]{64}$ ]]
           cd "$RUNNER_TEMP"
+          repo="repos/$GITHUB_REPOSITORY"
           gh api "$repo/releases/$CANDIDATE" > manifest.json
-          id=$(jq -er --arg file "check-$BUILD-$CPU.zip" --arg digest "sha256:$EXPECTED" '
-            select(.draft == true and .prerelease == true and .tag_name == "mac-qa-only")
+          id=$(jq -er --arg file "input-$BUILD-$CPU.zip" --arg digest "sha256:$EXPECTED" '
+            select(.draft == true and .prerelease == true and .tag_name == "mac-qa-only-p2")
             | [.assets[] | select(.name == $file and .digest == $digest and .state == "uploaded" and .size < 67108864)]
             | select(length == 1) | .[0].id' manifest.json)
           [[ "$id" =~ ^[0-9]+$ ]]
-          gh api "$repo/releases/assets/$id" -H 'Accept: application/octet-stream' > test.zip
-          echo "$EXPECTED  test.zip" | shasum -a 256 --check
-      - name: Check native launch, project, permissions and restored drafts
-        env:
-          CPU: ${{ matrix.cpu }}
-          BUILD: ${{ inputs.build }}
+          gh api "$repo/releases/assets/$id" -H 'Accept: application/octet-stream' > input.zip
+          echo "$EXPECTED  input.zip" | shasum -a 256 --check
+      - name: Seal new development build and verify a clean extraction
         shell: bash
         run: |
           set -euo pipefail
           cd "$RUNNER_TEMP"
-          dir="$RUNNER_TEMP/Check 空间 $CPU"
-          mkdir -p "$dir"
-          ditto -x -k test.zip "$dir"
-          base="$dir/Spaceport.app/Contents"
-          app="$base/MacOS/Spaceport"
-          python="$base/Resources/runtime/$CPU/bin/python3.12"
-          test -x "$app" && test -x "$python"
-          plutil -lint "$base/Info.plist"
-          test "$(plutil -extract CFBundleVersion raw -o - "$base/Info.plist")" = "$BUILD"
-          test "$(lipo -archs "$app")" = "$CPU"
-          test "$(lipo -archs "$python")" = "$CPU"
+          dir="$RUNNER_TEMP/Build 空间 $CPU"
+          mkdir "$dir"
+          ditto -x -k --qtn --extattr input.zip "$dir"
+          cd "$dir"
           sw_vers -productVersion
-          "$python" -I -B -X utf8 -c "import Cocoa, WebKit, objc, sqlite3, platform; print(platform.machine(), platform.python_version(), objc.__version__)"
-          for lang in zh en; do
-            log="$RUNNER_TEMP/check-$lang.txt"
-            printf 'Starting %s %s\n' "$CPU" "$lang"
-            if env -i HOME="$HOME" USER="$USER" TMPDIR="$TMPDIR" LANG=en_US.UTF-8 PATH=/usr/bin:/bin:/usr/sbin:/sbin "$app" --verify "--lang=$lang" > "$log" 2>&1; then
-              grep -Fx "SPACEPORT_MAC_VERIFY_OK $lang $CPU" "$log"
-            else
-              # Only fixed diagnostic codes and exception names can reach public output.
-              grep -E '^Spaceport (host failed|cannot start)[ :().a-zA-Z0-9_-]{1,72}$' "$log" || true
-              grep -Eo '^[a-zA-Z_.]+(Error|Exception):' "$log" | tail -n 4 || true
-              grep -Eo 'line [0-9]+, in [a-zA-Z_]+' "$log" | tail -n 4 || true
-              exit 1
-            fi
-          done
+          PY="$(command -v python3)"
+          log="$RUNNER_TEMP/native.txt"
+          if ! env -i HOME="$HOME" USER="$USER" TMPDIR="$TMPDIR" LANG=en_US.UTF-8 PATH=/usr/bin:/bin:/usr/sbin:/sbin "$PY" -I -B -X utf8 finalize.py --staging "$dir/stage" --output "$dir/out" --local-adhoc --test-fresh-build --source "$MANIFEST" --arch "$CPU" --build "$BUILD" > "$log" 2>&1; then
+            grep -E '^(TRACE |Spaceport host failed|SPACEPORT_MAC_|ValueError:|RuntimeError:|[a-zA-Z]+Error:)[A-Za-z0-9._ ()/-]{1,145}$' "$log" | tail -n 25 || true
+            grep -Eo 'line [0-9]+, in [a-zA-Z_]+' "$log" | tail -n 5 || true
+            exit 1
+          fi
+          grep -E '^(SPACEPORT_MAC_(VERIFY|SESSION)_OK |SEALED_AND_REVERIFIED )[0-9A-Za-z_ ]+$' "$log"
+          cd out
+          zip -q "$RUNNER_TEMP/verified-$BUILD-$CPU-$GITHUB_RUN_ID.zip" "Spaceport-1.34.0-macOS-$CPU.zip" SHA256SUMS.txt integrity.json
+      - name: Return only to the same unpublished draft
+        env:
+          GH_TOKEN: ${{ github.token }}
+        shell: bash
+        run: |
+          set -euo pipefail
+          [[ "$CANDIDATE" == "505431510" && "$BUILD" =~ ^[1-9][0-9]{0,4}$ && "$CPU" =~ ^(x86_64|arm64)$ ]]
+          cd "$RUNNER_TEMP"
+          file="verified-$BUILD-$CPU-$GITHUB_RUN_ID.zip"
+          [[ -f "$file" && ! -L "$file" && "$(stat -f %z "$file")" -lt 67108864 ]]
+          repo="repos/$GITHUB_REPOSITORY"
+          gh api "$repo/releases/$CANDIDATE" | jq -e 'select(.draft == true and .prerelease == true and .tag_name == "mac-qa-only-p2") | .id' > /dev/null
+          gh release upload mac-qa-only-p2 "$file" --repo "$GITHUB_REPOSITORY"
+          echo "DELIVERY_SHA $(shasum -a 256 "$file" | cut -d ' ' -f 1)"
