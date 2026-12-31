@@ -14,6 +14,14 @@ on:
         description: Approved source manifest SHA-256
         required: true
         type: string
+      arm_stage:
+        description: Independent Apple silicon staging hash
+        required: true
+        type: string
+      intel_stage:
+        description: Independent Intel staging hash
+        required: true
+        type: string
       arm64:
         description: Apple silicon input SHA-256
         required: true
@@ -43,6 +51,7 @@ jobs:
     env:
       CANDIDATE: ${{ inputs.candidate }}
       BUILD: ${{ inputs.build }}
+      STAGE_HASH: ${{ matrix.cpu == 'arm64' && inputs.arm_stage || inputs.intel_stage }}
       MANIFEST: ${{ inputs.source }}
       CPU: ${{ matrix.cpu }}
     steps:
@@ -54,7 +63,7 @@ jobs:
         run: |
           set -euo pipefail
           [[ "$(uname -m)" == "$CPU" && "$CANDIDATE" =~ ^[0-9]+$ && "$BUILD" =~ ^[1-9][0-9]{0,4}$ ]]
-          [[ "$CANDIDATE" == "505431510" && "$EXPECTED" =~ ^[0-9a-f]{64}$ && "$MANIFEST" =~ ^[0-9a-f]{64}$ ]]
+          [[ "$CANDIDATE" == "505431510" && "$EXPECTED" =~ ^[0-9a-f]{64}$ && "$MANIFEST" =~ ^[0-9a-f]{64}$ && "$STAGE_HASH" =~ ^[0-9a-f]{64}$ ]]
           cd "$RUNNER_TEMP"
           repo="repos/$GITHUB_REPOSITORY"
           gh api "$repo/releases/$CANDIDATE" > manifest.json
@@ -77,8 +86,8 @@ jobs:
           sw_vers -productVersion
           PY="$(command -v python3)"
           log="$RUNNER_TEMP/native.txt"
-          if ! env -i HOME="$HOME" USER="$USER" TMPDIR="$TMPDIR" LANG=en_US.UTF-8 PATH=/usr/bin:/bin:/usr/sbin:/sbin "$PY" -I -B -X utf8 finalize.py --staging "$dir/stage" --output "$dir/out" --local-adhoc --test-fresh-build --source "$MANIFEST" --arch "$CPU" --build "$BUILD" > "$log" 2>&1; then
-            grep -E '^(TRACE |Spaceport host failed|SPACEPORT_MAC_|ValueError:|RuntimeError:|[a-zA-Z]+Error:)[A-Za-z0-9._ ()/-]{1,145}$' "$log" | tail -n 25 || true
+          if ! env -i HOME="$HOME" USER="$USER" TMPDIR="$TMPDIR" LANG=en_US.UTF-8 PATH=/usr/bin:/bin:/usr/sbin:/sbin "$PY" -I -B -X utf8 finalize.py --staging "$dir/stage" --output "$dir/out" --local-adhoc --test-fresh-build --source "$MANIFEST" --stage-sha256 "$STAGE_HASH" --arch "$CPU" --build "$BUILD" > "$log" 2>&1; then
+            LC_ALL=C grep -a -E '^(TRACE |Spaceport host failed: |SPACEPORT_MAC_|ValueError:|RuntimeError:|[a-zA-Z]+Error:)[A-Za-z0-9._ :()/-]{1,136}$' "$log" | tail -n 36 || true
             grep -Eo 'line [0-9]+, in [a-zA-Z_]+' "$log" | tail -n 5 || true
             exit 1
           fi
